@@ -1,0 +1,69 @@
+name: Prepare Monthly Calendar Data
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 25th of every month at 23:30 India time
+    - cron: "0 18 25 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-months:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pillow
+
+      - name: Generate current and next month data
+        env:
+          TATHAASTU_API_KEY: ${{ secrets.TATHAASTU_API_KEY }}
+          NAVAMSHA_API_KEY: ${{ secrets.NAVAMSHA_API_KEY }}
+        run: python generator/generate_monthly_data.py
+
+      - name: Validate both monthly data files
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          for filename in ("calendar_month.json", "calendar_next_month.json"):
+              path = Path(filename)
+              if not path.exists():
+                  raise SystemExit(f"{filename} was not created")
+
+              data = json.loads(path.read_text(encoding="utf-8"))
+              days = data.get("days", [])
+              if len(days) not in (28, 29, 30, 31):
+                  raise SystemExit(f"{filename}: unexpected day count {len(days)}")
+
+              print(
+                  f"{filename}: {data.get('year')}-{data.get('month'):02d}, "
+                  f"{len(days)} days, {days[0]['date']} to {days[-1]['date']}"
+              )
+          PY
+
+      - name: Commit monthly data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add calendar_month.json calendar_next_month.json
+          if git diff --cached --quiet; then
+            echo "Monthly data is unchanged; nothing to commit."
+          else
+            git commit -m "Update current and next monthly calendar data"
+            git push
+          fi
