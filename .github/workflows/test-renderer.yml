@@ -1,0 +1,148 @@
+name: Render Daily Calendar
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 23:30 India time every day
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install renderer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-core
+          python -m pip install --upgrade pip
+          pip install pillow
+
+      - name: Prepare today's and tomorrow's renderer inputs
+        run: |
+          python - <<'PY'
+          import json
+          from datetime import datetime, timedelta
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+          targets = [
+              (today, "calendar_data_today.json"),
+              (today + timedelta(days=1), "calendar_data_tomorrow.json"),
+          ]
+
+          monthly_data = []
+          for filename in ("calendar_month.json", "calendar_next_month.json"):
+              path = Path(filename)
+              if not path.exists():
+                  raise SystemExit(f"Required monthly data file is missing: {filename}")
+              monthly_data.append(json.loads(path.read_text(encoding="utf-8")))
+
+          for target_date, output_name in targets:
+              matching = next(
+                  (data for data in monthly_data
+                   if data.get("year") == target_date.year
+                   and data.get("month") == target_date.month),
+                  None,
+              )
+              if matching is None:
+                  raise SystemExit(
+                      f"No stored monthly data for {target_date:%Y-%m}. "
+                      "Run Prepare Monthly Calendar Data first."
+                  )
+
+              available_dates = {day.get("date") for day in matching.get("days", [])}
+              if target_date.isoformat() not in available_dates:
+                  raise SystemExit(f"{target_date} is missing from stored monthly data.")
+
+              output = dict(matching)
+              output["target_date"] = target_date.isoformat()
+              Path(output_name).write_text(
+                  json.dumps(output, ensure_ascii=False, indent=2),
+                  encoding="utf-8",
+              )
+              print(f"Prepared {output_name} for {target_date}")
+          PY
+
+      - name: Render today's calendar
+        env:
+          CALENDAR_INPUT_FILE: calendar_data_today.json
+          CALENDAR_OUTPUT_FILE: dashboard_today.bin
+        run: python generator/render_calendar.py
+
+      - name: Render tomorrow's calendar
+        env:
+          CALENDAR_INPUT_FILE: calendar_data_tomorrow.json
+          CALENDAR_OUTPUT_FILE: dashboard_tomorrow.bin
+        run: python generator/render_calendar.py
+
+      - name: Create ESP32 bitmap files
+        run: |
+          cp dashboard_today.bin calendar_today.bin
+          cp dashboard_tomorrow.bin calendar.bin
+
+      - name: Verify bitmap files
+        run: |
+          python - <<'PY'
+          import os
+          expected = 800 * 480 // 8
+          for filename in ("calendar_today.bin", "calendar.bin"):
+              actual = os.path.getsize(filename)
+              print(f"{filename}: {actual} bytes (expected {expected})")
+              if actual != expected:
+                  raise SystemExit(f"Invalid bitmap size: {filename}")
+          print("Both calendar bitmaps are valid.")
+          PY
+
+      - name: Create preview PNGs
+        run: |
+          python - <<'PY'
+          from PIL import Image
+          width, height = 800, 480
+          expected = width * height // 8
+          for source, target in (
+              ("calendar_today.bin", "calendar-today-preview.png"),
+              ("calendar.bin", "calendar-preview.png"),
+          ):
+              with open(source, "rb") as file:
+                  raw = file.read()
+              if len(raw) != expected:
+                  raise SystemExit(f"Invalid bitmap size: {source}")
+              Image.frombytes("1", (width, height), raw).save(target)
+              print(f"Created {target}")
+          PY
+
+      - name: Commit updated calendar bitmaps
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add calendar_today.bin calendar.bin
+          if git diff --cached --quiet; then
+            echo "Calendar bitmaps are unchanged."
+          else
+            git commit -m "Update daily calendar bitmaps"
+            git push
+          fi
+
+      - name: Upload calendar previews
+        uses: actions/upload-artifact@v4
+        with:
+          name: calendar-dashboard-preview
+          path: |
+            calendar_today.bin
+            calendar.bin
+            calendar-today-preview.png
+            calendar-preview.png
